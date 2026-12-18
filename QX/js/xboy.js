@@ -1,11 +1,15 @@
 /*
- * xboy v3 调试版：在 v3 基础上加日志 + 通用播放字段兜底
- * 用途：定位"点播放跳购买页"到底卡在哪个接口
+ * xboy v4 调试版：解决点播放不跳购买页但播放界面不出来的问题
  *
- * 与 v3 的差别：
- *  1. 每个匹配到的 /api/ 请求都打印 [xboy] URL 和响应摘要到 QX 日志
- *  2. 额外做一层播放字段兜底：canWatch / hadWatch / canLoad / downloadPermission /
- *     isFree / isSubscription / hadSubscription / allow* 等统一解锁
+ * 日志显示：api/movie/watch 返回
+ *   {"data":{"hadWatch":false,"canWatch":false,"checkId":"00000000-0000-0000-0000-000000000000"},"playList":null}
+ * 脚本已把 data.hadWatch/data.canWatch 改成 true，但 App 仍每 3 秒轮询 watch，
+ * 说明它还要看 data.checkId（全 0 视为无效）和/或 playList（null 拿不到播放源）。
+ *
+ * 本版改动：
+ *  1. watch 响应：checkId 换成固定非零 UUID，playList 填入试探结构（url 用日志里的示例视频）
+ *  2. 日志里额外打印请求 method / body，方便看 App 到底传了什么
+ *  3. 其余改写与 v3_debug 相同
  */
 (function () {
   var url = ($request && $request.url) || '';
@@ -27,6 +31,8 @@
 
   var before = JSON.stringify(obj);
   var FAR = '2999-09-09 23:59:59';
+  var FAKE_CHECK_ID = '11111111-1111-1111-1111-111111111111';
+  var DEMO_URL = 'https://a.xo2xo.live/ImageAll/SpecialVideo/97b6473464cc46888d86.mp4';
 
   function markIsFreeDeep(node, depth) {
     if (!node || typeof node !== 'object' || depth > 12) return;
@@ -56,7 +62,6 @@
     }
   }
 
-  // 播放/观看/下载/订阅相关的通用兜底
   var TRUE_FIELDS = [
     'canwatch', 'hadwatch', 'canplay', 'hadplay', 'canload', 'hadload', 'candownload',
     'haddownloaditem', 'haddownload', 'downloadpermission', 'allowwatch', 'allowplay',
@@ -78,10 +83,7 @@
     for (var j = 0; j < keys.length; j++) {
       var k = keys[j], v = node[k];
       var lk = k.toLowerCase();
-      if (v !== null && typeof v === 'object') {
-        unlockPlayFields(v, depth + 1);
-        continue;
-      }
+      if (v !== null && typeof v === 'object') { unlockPlayFields(v, depth + 1); continue; }
       if (typeof v === 'boolean' || v === 0 || v === 1 || v === '0' || v === '1' || v === 'true' || v === 'false') {
         if (TRUE_FIELDS.indexOf(lk) !== -1) node[k] = (typeof v === 'string') ? 'true' : (typeof v === 'number' ? 1 : true);
         else if (FALSE_FIELDS.indexOf(lk) !== -1) node[k] = (typeof v === 'string') ? 'false' : (typeof v === 'number' ? 0 : false);
@@ -121,19 +123,33 @@
       }
     }
   } else if (u.indexOf('/movie/watch') !== -1) {
+    if (obj.data && typeof obj.data === 'object') {
+      obj.data.hadWatch = true;
+      obj.data.canWatch = true;
+      if (!obj.data.checkId || /^0+$/.test(String(obj.data.checkId).replace(/-/g, ''))) {
+        obj.data.checkId = FAKE_CHECK_ID;
+      }
+    }
     obj.hadWatch = true;
     obj.canWatch = true;
+    if (!obj.playList) {
+      obj.playList = [{
+        id: '1', name: '线路1', title: '线路1', line: 1, lineName: '线路1',
+        type: 0, sourcetype: 0,
+        url: DEMO_URL, playUrl: DEMO_URL, sourceUrl: DEMO_URL
+      }];
+    }
   } else if (u.indexOf('/versioniosnew') !== -1) {
     obj.Force = '-1';
   } else if (u.indexOf('/movie/') !== -1) {
     markIsFreeDeep(obj, 0);
   }
 
-  // 通用播放字段兜底（所有接口都跑一遍）
   unlockPlayFields(obj, 0);
 
   var after = JSON.stringify(obj);
-  console.log('[xboy] URL: ' + url);
+  console.log('[xboy] URL: ' + url + ' [' + (($request && $request.method) || '?') + ']');
+  if ($request && $request.body) console.log('[xboy] REQ : ' + String($request.body).slice(0, 800));
   console.log('[xboy] BEFORE: ' + before.slice(0, 1200));
   console.log('[xboy] AFTER : ' + after.slice(0, 1200));
 
