@@ -1,22 +1,11 @@
 /*
- * xboy 会员/付费解锁脚本 v3（适配 XBoy 1.6 新版接口）
+ * xboy v3 调试版：在 v3 基础上加日志 + 通用播放字段兜底
+ * 用途：定位"点播放跳购买页"到底卡在哪个接口
  *
- * 依据 2026-12-17 抓包：
- *   api/Account/IndexDetail          vipLevel / vipEndTime / cartoonVip / cartoonVipEndTime
- *   api/Account/IsVip                {"value":false}
- *   api/Account/CheckVip             播放前校验（响应结构未知，做深度解锁）
- *   api/download/UserAndDownloadInfo isVip / vipLevel / vipEndTime / downloadPermission / 下载配额
- *   api/movie/DetailInfo/{id}        movie.isFree / movie.hadDownLoadItem / canWatch
- *   api/movie/SpecialsVipData        订阅状态 hadSubscription / isSubscription / endTime
- *   api/movie/HomePlateFormRandom、homehot、youmaylike 等列表  isFree
- *   api/VersionIosNew                Force
- *
- * QX 配置：
- * [rewrite_local]
- * ^https?://([^/]*\.)?(xo2xo\.live|xboy\.app)/api/.*$ url script-response-body https://raw.githubusercontent.com/<你的用户名>/<仓库>/main/xboy_v3.js
- *
- * [mitm]
- * hostname = *.xo2xo.live, *.xboy.app
+ * 与 v3 的差别：
+ *  1. 每个匹配到的 /api/ 请求都打印 [xboy] URL 和响应摘要到 QX 日志
+ *  2. 额外做一层播放字段兜底：canWatch / hadWatch / canLoad / downloadPermission /
+ *     isFree / isSubscription / hadSubscription / allow* 等统一解锁
  */
 (function () {
   var url = ($request && $request.url) || '';
@@ -36,6 +25,9 @@
     return;
   }
 
+  var before = JSON.stringify(obj);
+  var FAR = '2999-09-09 23:59:59';
+
   function markIsFreeDeep(node, depth) {
     if (!node || typeof node !== 'object' || depth > 12) return;
     if (Array.isArray(node)) {
@@ -44,14 +36,12 @@
     }
     var keys = Object.keys(node);
     for (var j = 0; j < keys.length; j++) {
-      var k = keys[j];
-      var v = node[k];
+      var k = keys[j], v = node[k];
       if (k.toLowerCase() === 'isfree') node[k] = true;
       else if (v !== null && typeof v === 'object') markIsFreeDeep(v, depth + 1);
     }
   }
 
-  // 把对象里所有 false 布尔值改成 true（用于 IsVip / CheckVip 这类简单结果接口）
   function unlockBoolsDeep(node, depth) {
     if (!node || typeof node !== 'object' || depth > 10) return;
     if (Array.isArray(node)) {
@@ -60,26 +50,53 @@
     }
     var keys = Object.keys(node);
     for (var j = 0; j < keys.length; j++) {
-      var k = keys[j];
-      var v = node[k];
+      var k = keys[j], v = node[k];
       if (v === false) node[k] = true;
       else if (v !== null && typeof v === 'object') unlockBoolsDeep(v, depth + 1);
     }
   }
 
-  var FAR = '2999-09-09 23:59:59';
+  // 播放/观看/下载/订阅相关的通用兜底
+  var TRUE_FIELDS = [
+    'canwatch', 'hadwatch', 'canplay', 'hadplay', 'canload', 'hadload', 'candownload',
+    'haddownloaditem', 'haddownload', 'downloadpermission', 'allowwatch', 'allowplay',
+    'allowdownload', 'canview', 'hadview', 'isvip', 'isvipuser', 'vipstatus',
+    'issubscription', 'hadsubscription', 'issubscribed', 'hassubscription',
+    'canwatchmovie', 'canplaymovie', 'isplay', 'isplaying'
+  ];
+  var FALSE_FIELDS = [
+    'needpay', 'needvip', 'needbuy', 'needpurchase', 'needunlock', 'needlogin',
+    'needauth', 'islock', 'locked', 'islocked', 'ispaywall'
+  ];
+  function unlockPlayFields(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 12) return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) unlockPlayFields(node[i], depth + 1);
+      return;
+    }
+    var keys = Object.keys(node);
+    for (var j = 0; j < keys.length; j++) {
+      var k = keys[j], v = node[k];
+      var lk = k.toLowerCase();
+      if (v !== null && typeof v === 'object') {
+        unlockPlayFields(v, depth + 1);
+        continue;
+      }
+      if (typeof v === 'boolean' || v === 0 || v === 1 || v === '0' || v === '1' || v === 'true' || v === 'false') {
+        if (TRUE_FIELDS.indexOf(lk) !== -1) node[k] = (typeof v === 'string') ? 'true' : (typeof v === 'number' ? 1 : true);
+        else if (FALSE_FIELDS.indexOf(lk) !== -1) node[k] = (typeof v === 'string') ? 'false' : (typeof v === 'number' ? 0 : false);
+      }
+    }
+  }
 
   if (u.indexOf('/account/indexdetail') !== -1) {
-    // 账号详情：VIP 等级 3（年卡），到期时间拉满，卡通 VIP 也开
     obj.vipLevel = 3;
     obj.vipEndTime = FAR;
     obj.cartoonVip = true;
     obj.cartoonVipEndTime = FAR;
   } else if (u.indexOf('/account/isvip') !== -1 || u.indexOf('/account/checkvip') !== -1) {
-    // 会员校验接口
     unlockBoolsDeep(obj, 0);
   } else if (u.indexOf('/download/useranddownloadinfo') !== -1) {
-    // 下载页用户信息
     obj.isVip = true;
     obj.vipLevel = 3;
     obj.vipEndTime = FAR;
@@ -88,7 +105,6 @@
     obj.toDayCanLoadCount = 99999;
     obj.showAdv = false;
   } else if (u.indexOf('/movie/detailinfo') !== -1) {
-    // 影片详情：免费 + 可下载 + 可观看
     if (obj.movie && typeof obj.movie === 'object') {
       obj.movie.isFree = true;
       obj.movie.hadDownLoadItem = true;
@@ -96,7 +112,6 @@
     }
     obj.canWatch = true;
   } else if (u.indexOf('/movie/specialsvipdata') !== -1) {
-    // 特别频道订阅状态
     var list = obj.data || obj.result || [];
     for (var i = 0; i < list.length; i++) {
       if (list[i] && typeof list[i] === 'object') {
@@ -106,16 +121,21 @@
       }
     }
   } else if (u.indexOf('/movie/watch') !== -1) {
-    // 旧播放鉴权接口（若新版还在用）
     obj.hadWatch = true;
     obj.canWatch = true;
   } else if (u.indexOf('/versioniosnew') !== -1) {
-    // 取消强制更新
     obj.Force = '-1';
   } else if (u.indexOf('/movie/') !== -1) {
-    // 列表类接口：所有 isFree 置 true
     markIsFreeDeep(obj, 0);
   }
 
-  $done({ body: JSON.stringify(obj) });
+  // 通用播放字段兜底（所有接口都跑一遍）
+  unlockPlayFields(obj, 0);
+
+  var after = JSON.stringify(obj);
+  console.log('[xboy] URL: ' + url);
+  console.log('[xboy] BEFORE: ' + before.slice(0, 1200));
+  console.log('[xboy] AFTER : ' + after.slice(0, 1200));
+
+  $done({ body: after });
 })();
